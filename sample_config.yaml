@@ -19,7 +19,7 @@ application:
   debug: false
 
   # HTTP port used by the application.
-  app_port: 5000
+  app_port: 5005
 
   # Application environment name.
   # Common values are 'production' and 'development'.
