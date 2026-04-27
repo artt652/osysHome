@@ -25,7 +25,8 @@ RUN git clone https://github.com/Anisan/osysHome-Modules.git /app/plugins/Module
     git clone https://github.com/Anisan/osysHome-Users.git /app/plugins/Users && \
     git clone https://github.com/Anisan/osysHome-Scheduler.git /app/plugins/Scheduler && \
     git clone https://github.com/Anisan/osysHome-wsServer.git /app/plugins/wsServer && \
-    git clone https://github.com/Anisan/osysHome-Dashboard.git /app/plugins/Dashboard
+    git clone https://github.com/Anisan/osysHome-Dashboard.git /app/plugins/Dashboard && \
+    git clone https://github.com/Anisan/osysHome-Docs.git /app/plugins/Docs
 
 # Копирование файла настройки
 COPY sample_config.yaml /app/config.yaml
