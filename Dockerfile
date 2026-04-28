@@ -2,7 +2,11 @@ FROM python:3.13
 
 ENV PYTHONUNBUFFERED=1
 
+# Установите зависимости ОС
 RUN apt-get update && apt-get install -y \
+    vlc \
+    libvlc-dev \
+    ffmpeg \
     git \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
