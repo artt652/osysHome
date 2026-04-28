@@ -1,46 +1,33 @@
-# Используйте официальный образ Python
 FROM python:3.13
 
-# Установите переменную окружения для улучшения вывода
 ENV PYTHONUNBUFFERED=1
 
-# Установите зависимости ОС
 RUN apt-get update && apt-get install -y \
-    #vlc \
-    #libvlc-dev \
-    #ffmpeg \
     git \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Установите рабочую директорию в контейнере
-WORKDIR /app
+WORKDIR /app_default
 
-# Клонируйте репозитории в папку plugins_default (резервная копия в образе)
-RUN mkdir -p /app/plugins_default && \
-    git clone https://github.com/Anisan/osysHome-Modules.git /app/plugins_default/Modules && \
-    git clone https://github.com/Anisan/osysHome-Objects.git /app/plugins_default/Objects && \
-    git clone https://github.com/Anisan/osysHome-Users.git /app/plugins_default/Users && \
-    git clone https://github.com/Anisan/osysHome-Scheduler.git /app/plugins_default/Scheduler && \
-    git clone https://github.com/Anisan/osysHome-wsServer.git /app/plugins_default/wsServer && \
-    git clone https://github.com/Anisan/osysHome-Dashboard.git /app/plugins_default/Dashboard && \
-    git clone https://github.com/Anisan/osysHome-Docs.git /app/plugins_default/Docs
+RUN git clone https://github.com/Anisan/osysHome-Modules.git /app_default/plugins/Modules && \
+    git clone https://github.com/Anisan/osysHome-Objects.git /app_default/plugins/Objects && \
+    git clone https://github.com/Anisan/osysHome-Users.git /app_default/plugins/Users && \
+    git clone https://github.com/Anisan/osysHome-Scheduler.git /app_default/plugins/Scheduler && \
+    git clone https://github.com/Anisan/osysHome-wsServer.git /app_default/plugins/wsServer && \
+    git clone https://github.com/Anisan/osysHome-Dashboard.git /app_default/plugins/Dashboard && \
+    git clone https://github.com/Anisan/osysHome-Docs.git /app_default/plugins/Docs
 
-# Копирование файла настройки
-COPY sample_config.yaml /app/sample_config.yaml
-
-# Скопируйте зависимости и установите их
-COPY requirements.txt /app/
+COPY sample_config.yaml /app_default/sample_config.yaml
+COPY requirements.txt /app_default/
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Установите зависимости плагинов
-RUN find /app/plugins_default -name "requirements.txt" -exec pip install --no-cache-dir -r {} \;
+RUN find /app_default/plugins -name "requirements.txt" -exec pip install --no-cache-dir -r {} \;
 
-# Скопируйте остальные файлы приложения
-COPY . /app/
+COPY . /app_default/
 
-# Entrypoint
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
+
+WORKDIR /app
 
 ENTRYPOINT ["/entrypoint.sh"]
