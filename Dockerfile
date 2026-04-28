@@ -33,6 +33,9 @@ COPY sample_config.yaml /app/sample_config.yaml
 COPY requirements.txt /app/
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Установите зависимости плагинов
+RUN find /app/plugins_default -name "requirements.txt" -exec pip install --no-cache-dir -r {} \;
+
 # Скопируйте остальные файлы приложения
 COPY . /app/
 
