@@ -3,7 +3,6 @@ FROM python:3.13
 
 # Установите переменную окружения для улучшения вывода
 ENV PYTHONUNBUFFERED=1
-ENV PORT=8085
 
 # Установите зависимости ОС
 RUN apt-get update && apt-get install -y \
