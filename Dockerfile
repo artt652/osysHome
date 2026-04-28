@@ -2,7 +2,7 @@
 FROM python:3.13
 
 # Установите переменную окружения для улучшения вывода
-ENV PYTHONUNBUFFERED 1
+ENV PYTHONUNBUFFERED=1
 
 # Установите зависимости ОС
 RUN apt-get update && apt-get install -y \
@@ -16,20 +16,18 @@ RUN apt-get update && apt-get install -y \
 # Установите рабочую директорию в контейнере
 WORKDIR /app
 
-# Создайте папку plugins
-RUN mkdir -p /app/plugins
-
-# Клонируйте репозитории в папку plugins
-RUN git clone https://github.com/Anisan/osysHome-Modules.git /app/plugins/Modules && \
-    git clone https://github.com/Anisan/osysHome-Objects.git /app/plugins/Objects && \
-    git clone https://github.com/Anisan/osysHome-Users.git /app/plugins/Users && \
-    git clone https://github.com/Anisan/osysHome-Scheduler.git /app/plugins/Scheduler && \
-    git clone https://github.com/Anisan/osysHome-wsServer.git /app/plugins/wsServer && \
-    git clone https://github.com/Anisan/osysHome-Dashboard.git /app/plugins/Dashboard && \
-    git clone https://github.com/Anisan/osysHome-Docs.git /app/plugins/Docs
+# Клонируйте репозитории в папку plugins_default (резервная копия в образе)
+RUN mkdir -p /app/plugins_default && \
+    git clone https://github.com/Anisan/osysHome-Modules.git /app/plugins_default/Modules && \
+    git clone https://github.com/Anisan/osysHome-Objects.git /app/plugins_default/Objects && \
+    git clone https://github.com/Anisan/osysHome-Users.git /app/plugins_default/Users && \
+    git clone https://github.com/Anisan/osysHome-Scheduler.git /app/plugins_default/Scheduler && \
+    git clone https://github.com/Anisan/osysHome-wsServer.git /app/plugins_default/wsServer && \
+    git clone https://github.com/Anisan/osysHome-Dashboard.git /app/plugins_default/Dashboard && \
+    git clone https://github.com/Anisan/osysHome-Docs.git /app/plugins_default/Docs
 
 # Копирование файла настройки
-COPY sample_config.yaml /app/config.yaml
+COPY sample_config.yaml /app/sample_config.yaml
 
 # Скопируйте зависимости и установите их
 COPY requirements.txt /app/
@@ -38,5 +36,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Скопируйте остальные файлы приложения
 COPY . /app/
 
-# Запустите ваше приложение
-CMD ["python", "main.py"]
+# Entrypoint
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+ENTRYPOINT ["/entrypoint.sh"]
