@@ -12,9 +12,10 @@ from app.core.models.Clasess import Object, Property, Value, History
 from app.core.lib.common import setTimeout
 from app.core.lib.execute import execute_and_capture_output
 from app.logging_config import getLogger
-from app.core.MonitoredThreadPool import MonitoredThreadPool
+from app.core.MonitoredThreadPool import AdaptiveThreadPoolRouter
 from app.configuration import Config
 import threading
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 import logging
@@ -28,8 +29,19 @@ class ObjectLoggerAdapter(logging.LoggerAdapter):
         object_name = self.extra.get('object_name', 'Unknown')
         return f'[{object_name}] {msg}', kwargs
 
-# Глобальный пул потоков
-_poolLinkedProperty = MonitoredThreadPool(thread_name_prefix="linkedProperty")
+# Глобальный роутер потоков для linkedProperty/proxy задач.
+# Safe-by-default: неизвестные/проблемные плагины попадают в quarantine pool.
+_poolLinkedProperty = AdaptiveThreadPoolRouter(
+    pool_name="linkedProperty",
+    trusted_queue_size=Config.POOL_MAX_SIZE if Config.POOL_MAX_SIZE is not None else ((Config.POOL_SIZE if Config.POOL_SIZE is not None else 10) * 5),
+    medium_queue_size=max(10, (Config.POOL_MAX_SIZE if Config.POOL_MAX_SIZE is not None else (Config.POOL_SIZE if Config.POOL_SIZE is not None else 10) * 5)),
+    safe_queue_size=max(5, (Config.POOL_MAX_SIZE if Config.POOL_MAX_SIZE is not None else (Config.POOL_SIZE if Config.POOL_SIZE is not None else 10) * 5)),
+    promotion_success_threshold_medium=1,
+    promotion_success_threshold=20,
+    max_failure_ratio_for_promotion=0.05,
+    timeout_like_degrade_threshold=3,
+    quarantine_duration_seconds=300,
+)
 
 
 @dataclass
@@ -64,7 +76,7 @@ class BatchWriter:
         self._total_values_updated = 0  # Всего обновлено значений
         self._total_history_inserted = 0  # Всего вставлено записей истории
         self._total_errors = 0  # Всего ошибок
-        self._flush_times = []  # Времена выполнения записей (последние 100)
+        self._flush_history: deque = deque(maxlen=100)  # История последних flush
         self._last_flush_time: Optional[datetime.datetime] = None
         self._last_error: Optional[str] = None
         self._last_error_time: Optional[datetime.datetime] = None
@@ -98,6 +110,26 @@ class BatchWriter:
         """Принудительно и синхронно записывает текущий батч (для init-сценариев)"""
         self._flush_internal()
 
+    def _append_flush_history(
+        self,
+        *,
+        duration_seconds: float,
+        batch_size: int,
+        values_count: int,
+        history_count: int,
+        success: bool,
+        error: Optional[str] = None,
+    ):
+        self._flush_history.append({
+            "duration_seconds": round(duration_seconds, 4),
+            "batch_size": batch_size,
+            "values_count": values_count,
+            "history_count": history_count,
+            "success": success,
+            "error": error,
+            "timestamp": convert_utc_to_local(get_now_to_utc()).isoformat(),
+        })
+
     def _flush_internal(self):
         """Внутренний метод для записи батча (вызывается в отдельном потоке)"""
         start_time = time.time()
@@ -106,11 +138,29 @@ class BatchWriter:
 
         with self._lock:
             if not self._batch:
+                execution_time = time.time() - start_time
+                self._append_flush_history(
+                    duration_seconds=execution_time,
+                    batch_size=0,
+                    values_count=0,
+                    history_count=0,
+                    success=True,
+                )
                 return
             batch = self._batch[:]
             self._batch.clear()
 
+        batch_size = len(batch)
         if not batch:
+            execution_time = time.time() - start_time
+            with self._lock:
+                self._append_flush_history(
+                    duration_seconds=execution_time,
+                    batch_size=0,
+                    values_count=0,
+                    history_count=0,
+                    success=True,
+                )
             return
 
         try:
@@ -229,19 +279,31 @@ class BatchWriter:
                     self._total_values_updated += values_count
                     self._total_history_inserted += history_count
                     self._last_flush_time = get_now_to_utc()
-                    # Сохраняем последние 100 времен выполнения
-                    self._flush_times.append(execution_time)
-                    if len(self._flush_times) > 100:
-                        self._flush_times.pop(0)
+                    self._append_flush_history(
+                        duration_seconds=execution_time,
+                        batch_size=batch_size,
+                        values_count=values_count,
+                        history_count=history_count,
+                        success=True,
+                    )
 
         except Exception as ex:
             error_msg = str(ex)
             _logger.exception("Error in batch write: %s", ex, exc_info=True)
+            execution_time = time.time() - start_time
             # Обновляем статистику ошибок
             with self._lock:
                 self._total_errors += 1
                 self._last_error = error_msg
                 self._last_error_time = get_now_to_utc()
+                self._append_flush_history(
+                    duration_seconds=execution_time,
+                    batch_size=batch_size,
+                    values_count=0,
+                    history_count=0,
+                    success=False,
+                    error=error_msg,
+                )
 
     def shutdown(self, wait: bool = True):
         """Корректное завершение работы батчера"""
@@ -269,9 +331,15 @@ class BatchWriter:
         """Возвращает статистику работы батчера"""
         with self._lock:
             current_batch_size = len(self._batch)
-            avg_flush_time = sum(self._flush_times) / len(self._flush_times) if self._flush_times else 0
-            min_flush_time = min(self._flush_times) if self._flush_times else 0
-            max_flush_time = max(self._flush_times) if self._flush_times else 0
+            flush_history = list(self._flush_history)
+            successful_durations = [
+                entry["duration_seconds"]
+                for entry in flush_history
+                if entry.get("success") and entry.get("batch_size", 0) > 0
+            ]
+            avg_flush_time = sum(successful_durations) / len(successful_durations) if successful_durations else 0
+            min_flush_time = min(successful_durations) if successful_durations else 0
+            max_flush_time = max(successful_durations) if successful_durations else 0
 
             return {
                 "flush_interval": self.flush_interval,
@@ -289,8 +357,9 @@ class BatchWriter:
                     "avg_seconds": round(avg_flush_time, 4),
                     "min_seconds": round(min_flush_time, 4),
                     "max_seconds": round(max_flush_time, 4),
-                    "count": len(self._flush_times)
+                    "count": len(flush_history)
                 },
+                "flush_history": flush_history,
                 "efficiency": {
                     "avg_batch_size": round(self._total_added / self._total_flushed, 2) if self._total_flushed > 0 else 0,
                     "error_rate": round((self._total_errors / self._total_flushed * 100), 2) if self._total_flushed > 0 else 0
@@ -1118,7 +1187,14 @@ class ObjectManager:
 
                             # _poolLinkedProperty.submit(task_wrapper(plugin, self.name, name, value), task_id=f"{self.name, name}")
 
-                            _poolLinkedProperty.submit(plugin.changeLinkedProperty, f"{link}_{self.name}.{name}", self.name, name, value)
+                            _poolLinkedProperty.submit(
+                                plugin.changeLinkedProperty,
+                                f"{link}_{self.name}.{name}",
+                                link,
+                                self.name,
+                                name,
+                                value
+                            )
                         except Exception as e:
                             _logger.exception(e)
 
@@ -1131,7 +1207,15 @@ class ObjectManager:
                     #         plugin.changeProperty(object_name, property_name, property_value)
                     #     return wrapper
                     # _poolLinkedProperty.submit(task_wrapper(plugin, self.name, name, value), task_id=f"proxy_{self.name, name}")
-                    _poolLinkedProperty.submit(plugin.changeProperty, f"proxy_{plugin.name}_{self.name}.{name}", self.name, name, value)
+                    _poolLinkedProperty.submit(
+                        plugin.changeProperty,
+                        f"proxy_{plugin.name}_{self.name}.{name}",
+                        f"proxy:{plugin.name}",
+                        self.name,
+                        name,
+                        value,
+                        ignore_owner_limit=True,
+                    )
 
                 except Exception as e:
                     _logger.exception(e)
@@ -1291,10 +1375,25 @@ class ObjectManager:
             }
             methods = self.methods[name].methods
             output = ''
+            method_context = {
+                'object': self.name,
+                'method': name,
+                'owner': None,
+                'source': source,
+            }
             for method in methods:
-                res, error = execute_and_capture_output(method['code'],variables)
+                method_context['owner'] = method.get('owner')
+                res, error = execute_and_capture_output(
+                    method['code'],
+                    variables,
+                    code_filename=f"<Method:{self.name}.{name}>",
+                    method_context=method_context,
+                )
                 if error:
-                    self._logger.error("Error executing method %s.%s: %s", method['owner'], name, res)
+                    self._logger.error(
+                        "Error executing method %s.%s: %s",
+                        method['owner'], name, res,
+                    )
                     output += "Error method in " + method['owner'] + "\n" + res
                     break
                 if res:

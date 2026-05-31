@@ -1,6 +1,7 @@
 """ Main module """
 import os
 import json
+from collections import OrderedDict
 from importlib import import_module
 from flask import Flask, request, render_template, current_app, session, has_app_context, jsonify
 # import flask_monitoringdashboard as dashboard
@@ -17,7 +18,7 @@ from app.utils import get_current_version
 
 from .logging_config import getLogger, security_audit_log
 _logger = getLogger('flask')
-_logger_error_http = getLogger('404')
+_logger_error_http = getLogger('http_errors')
 
 
 def _get_client_ip():
@@ -25,6 +26,36 @@ def _get_client_ip():
     if request.headers.getlist("X-Forwarded-For"):
         return request.headers.getlist("X-Forwarded-For")[0]
     return request.remote_addr or '?'
+
+
+def _get_request_source():
+    """Краткое описание источника запроса для логов безопасности."""
+    return {
+        "ip": _get_client_ip(),
+        "referrer": request.referrer or request.headers.get("Referer") or "",
+        "origin": request.headers.get("Origin", ""),
+        "host": request.host or "",
+    }
+
+
+def _log_http_error(level, message, details=None):
+    """Единый расширенный формат для _logger_error_http."""
+    source = _get_request_source()
+    resource = request.full_path.rstrip('?') or request.path or request.url
+    log_method = getattr(_logger_error_http, level, _logger_error_http.warning)
+    log_method(
+        "%s: resource=%s endpoint=%s source_ip=%s referrer=%s origin=%s host=%s method=%s user=%s details=%s",
+        message,
+        resource,
+        request.endpoint or '?',
+        source["ip"],
+        source["referrer"],
+        source["origin"],
+        source["host"],
+        request.method,
+        getattr(current_user, 'username', '') or 'anonymous',
+        details or '',
+    )
 
 def createApp(config_object):
     """An application factory, as explained here:
@@ -70,6 +101,9 @@ def createApp(config_object):
     registerErrorHandlers(app)
     registerShellcontext(app)
     registerCommands(app)
+    # importlib: "import app.core..." would shadow local Flask variable "app"
+    import importlib
+    importlib.import_module('app.core.models.CustomFunctions')
     from app.database import sync_db
     sync_db(app)  # sync system tables
     registerPlugins(app)
@@ -137,11 +171,18 @@ def createApp(config_object):
         cache = build_intelli_cache(all_modules)
         app.extensions['intelli_cache'] = cache
 
+        from app.core.main.CustomFunctionRegistry import custom_function_registry
+        custom_function_registry.load_all()
+        app.extensions['custom_function_intelli_cache'] = custom_function_registry.get_intelli_cache()
+
     return app
 
 def load_translations(app):
     """Загружает переводы из JSON файлов"""
     app.translations = {}
+    app.translation_files = {}
+    app.translation_lru = OrderedDict()
+    app.config['TRANSLATION_CACHE_SIZE'] = app.config.get('TRANSLATION_CACHE_SIZE', 3)
     app.config['LANGUAGES'] = []
     base_dir = os.path.dirname(os.path.dirname(__file__))
 
@@ -160,23 +201,53 @@ def load_translations(app):
                 if os.path.exists(plugin_trans_dir):
                     load_translation_files(app, plugin_trans_dir)
 
+    # Стабильный порядок языков во всех шаблонах/формах
+    app.config['LANGUAGES'].sort()
+
 def load_translation_files(app, trans_dir):
-    for filename in os.listdir(trans_dir):
+    for filename in sorted(os.listdir(trans_dir)):
         if filename.endswith('.json'):
             lang = filename[:-5]
             if lang not in app.translations:
                 app.translations[lang] = {}
+            if lang not in app.translation_files:
+                app.translation_files[lang] = []
             filepath = os.path.join(trans_dir, filename)
+            app.translation_files[lang].append(filepath)
 
+            # Обновляем список языков
+            if lang not in app.config['LANGUAGES']:
+                app.config['LANGUAGES'].append(lang)
+
+
+def ensure_language_loaded(app, lang):
+    """Ленивая загрузка переводов для языка + LRU-кэш языков."""
+    if lang not in app.translation_files:
+        return False
+
+    already_loaded = bool(app.translations.get(lang))
+    if not already_loaded:
+        for filepath in app.translation_files.get(lang, []):
             with open(filepath, 'r', encoding='utf-8') as f:
                 dict_translate = json.load(f)
                 for key, value in dict_translate.items():
                     if key not in app.translations[lang]:
                         app.translations[lang][key] = value
 
-            # Обновляем список языков
-            if lang not in app.config['LANGUAGES']:
-                app.config['LANGUAGES'].append(lang)
+    # Обновляем позицию языка в LRU
+    if lang in app.translation_lru:
+        app.translation_lru.move_to_end(lang)
+    else:
+        app.translation_lru[lang] = True
+
+    max_cached = app.config.get('TRANSLATION_CACHE_SIZE', 3)
+    while len(app.translation_lru) > max_cached:
+        old_lang, _ = app.translation_lru.popitem(last=False)
+        if old_lang != lang and old_lang in app.translations:
+            # Освобождаем память: язык останется известным, но будет перезагружен при обращении.
+            app.translations[old_lang] = {}
+
+    return True
 
 def get_current_language():
     """Определяет текущий язык"""
@@ -212,8 +283,9 @@ def translate(key, lang=None):
     app = current_app._get_current_object()
     lang = lang or get_current_language()
 
-    if lang not in app.translations:
+    if lang not in current_app.config['LANGUAGES']:
         lang = current_app.config.get('DEFAULT_LANGUAGE','en')
+    ensure_language_loaded(app, lang)
 
     # Поиск перевода
     if key in app.translations[lang] and app.translations[lang][key] != '':
@@ -368,6 +440,7 @@ def registerErrorHandlers(app):
 
         # Доступ запрещён (недостаточно прав)
         if access is False:
+            _log_http_error('warning', "403 Forbidden (pre-check)")
             if request.blueprint == 'api':
                 return jsonify({
                     'success': False,
@@ -386,7 +459,7 @@ def registerErrorHandlers(app):
     # Обработчик ошибки 404
     @app.errorhandler(404)
     def page_not_found(error):
-        _logger_error_http.info(f"404 error from {request.remote_addr}: {request.url}")
+        _log_http_error('info', "404 Not Found", error)
         return render_template('errors/page-404.html'), 404
 
     @app.errorhandler(403)
@@ -400,7 +473,7 @@ def registerErrorHandlers(app):
             )
         except Exception:
             pass
-        _logger_error_http.warning(error)
+        _log_http_error('warning', "403 Forbidden", error)
         return render_template('errors/page-403.html'), 403
 
     @app.route('/forbidden')
